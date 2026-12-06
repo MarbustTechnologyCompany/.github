@@ -106,7 +106,6 @@ jobs:
           set -euo pipefail
           SHORT="$(git -C /tmp/claudeskills rev-parse --short HEAD)"
           BR="chore/sync-skills-${SHORT}"
-          DEST_RE="$(printf '%s' "${DEST%/}" | sed 's/[][.^$*+?(){}|\]/\&/g')"
 
           # Cierra los PRs de sincronización abiertos de OTRAS versiones de ClaudeSkills: ya
           # quedaron obsoletos (antes se acumulaban, uno por versión, sin que nadie los cerrara).
@@ -125,9 +124,20 @@ jobs:
           # cualquier otra cosa, queda abierto para revisión humana. Si el repo exige revisiones o
           # checks que impiden el merge, también queda abierto (con aviso en el log).
           # Un merge hecho con el GITHUB_TOKEN no dispara otros workflows: no redespliega el sitio.
+          # true si la ruta es exactamente <DEST>/<skill>/SKILL.md (sin regex de la ruta: lleva puntos).
+          es_skill() {
+            local resto="${1#"${DEST%/}/"}" nombre
+            [ "$resto" != "$1" ] || return 1
+            [[ "$resto" == */SKILL.md ]] || return 1
+            nombre="${resto%/SKILL.md}"
+            [[ "$nombre" =~ ^[A-Za-z0-9._-]+$ ]]
+          }
           mergear() {
-            local pr="$1" fuera
-            fuera="$(gh pr diff "$pr" --name-only | grep -vE "^${DEST_RE}/[A-Za-z0-9._-]+/SKILL\.md$" || true)"
+            local pr="$1" fuera="" f
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              es_skill "$f" || fuera+="$f"$'\n'
+            done < <(gh pr diff "$pr" --name-only)
             if [ -n "$fuera" ]; then
               echo "::warning::El PR #$pr toca archivos fuera de las skills; queda abierto para revisión:"
               printf '%s\n' "$fuera"
