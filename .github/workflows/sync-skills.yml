@@ -5,12 +5,17 @@ name: sync-skills (reusable)
 #   jobs:
 #     sync:
 #       uses: MarbustTechnologyCompany/.github/.github/workflows/sync-skills.yml@main
-#       secrets: inherit                 # pasa el secret SKILLS_DEPLOY_KEY del repo
+#       permissions:                     # el default de la org es read y un reusable no puede
+#         contents: write                # exceder los permisos del caller (startup_failure)
+#         pull-requests: write
+#       secrets:
+#         SKILLS_DEPLOY_KEY: ${{ secrets.SKILLS_DEPLOY_KEY }}
 #       with:
 #         skills: trabajar-un-issue,escribir-un-issue,revisar-codigo
 #
-# Copia las skills designadas desde el directorio oficial ClaudeSkills (solo lectura)
-# y abre un PR si cambiaron. No edites a mano la copia del repo: se sincroniza desde aquí.
+# Copia las skills designadas desde el directorio oficial ClaudeSkills (solo lectura), abre un
+# PR si cambiaron, cierra los PRs de sincronización obsoletos y mergea el nuevo si solo toca
+# archivos SKILL.md bajo la carpeta destino. No edites a mano la copia del repo.
 
 on:
   workflow_call:
@@ -93,23 +98,63 @@ jobs:
             cp -- "$src" "$DEST/$s/SKILL.md"
           done
 
-      - name: Abrir PR si hay cambios
+      - name: Abrir el PR, cerrar los obsoletos y mergear
         env:
           GH_TOKEN: ${{ github.token }}
           DEST: ${{ inputs.dest }}
         run: |
           set -euo pipefail
+          BASE="$(git rev-parse --abbrev-ref HEAD)"
+          SHORT="$(git -C /tmp/claudeskills rev-parse --short HEAD)"
+          export BR="chore/sync-skills-${SHORT}"
+          TITULO="chore: sincronizar skills oficiales (ClaudeSkills@${SHORT})"
+
+          # Cierra los PRs de sincronización de OTRAS versiones (quedaron obsoletos). Solo los que
+          # abrió este bot, desde este mismo repo (no forks) y con el título de sincronización.
+          cerrar_obsoletos() {
+            gh pr list --state open --limit 1000 --json number,headRefName,isCrossRepository,author,title \
+              --jq '.[] | select(.isCrossRepository == false and .author.is_bot == true
+                      and (.title | startswith("chore: sincronizar skills oficiales"))
+                      and (.headRefName | startswith("chore/sync-skills-"))
+                      and .headRefName != env.BR) | .number' |
+            while read -r n; do
+              gh pr close "$n" --delete-branch \
+                --comment "Reemplazado por la sincronización con ClaudeSkills@${SHORT}. Se cierra por obsoleto." \
+                || echo "::warning::No se pudo cerrar el PR #$n"
+            done
+          }
+
+          # true si la ruta es exactamente <DEST>/<skill>/SKILL.md (sin regex de la ruta: lleva puntos).
+          es_skill() {
+            local resto="${1#"${DEST%/}/"}" nombre
+            [ "$resto" != "$1" ] || return 1
+            [[ "$resto" == */SKILL.md ]] || return 1
+            nombre="${resto%/SKILL.md}"
+            [[ "$nombre" =~ ^[A-Za-z0-9._-]+$ ]]
+          }
+
+          # Verifica el commit que se va a mergear: solo agrega o modifica <DEST>/<skill>/SKILL.md y
+          # cada archivo es IDÉNTICO al del directorio oficial clonado. Imprime lo que no cumple.
+          verificar_commit() {
+            local sha="$1" st f s
+            while IFS=$'\t' read -r st f; do
+              [ -n "$f" ] || continue
+              if { [ "$st" != "A" ] && [ "$st" != "M" ]; } || ! es_skill "$f"; then
+                echo "$st $f"
+                continue
+              fi
+              s="${f#"${DEST%/}/"}"; s="${s%/SKILL.md}"
+              git show "$sha:$f" | cmp -s - "/tmp/claudeskills/$s/SKILL.md" || echo "distinto del oficial: $f"
+            done < <(git diff --no-renames --name-status "$sha~1" "$sha")
+          }
+
           git add -- "$DEST"
           if git diff --cached --quiet; then
             echo "Las skills ya están al día; sin PR."
+            cerrar_obsoletos
             exit 0
           fi
-          SHORT="$(git -C /tmp/claudeskills rev-parse --short HEAD)"
-          BR="chore/sync-skills-${SHORT}"
-          if git ls-remote --exit-code --heads origin "$BR" >/dev/null 2>&1; then
-            echo "Ya existe la rama $BR para este commit de ClaudeSkills; nada que hacer en esta corrida."
-            exit 0
-          fi
+
           # Novedad según la clase del repo destino (producto exige pública+hito; cliente/interno solo interna)
           CLASE="$(node -e "try{process.stdout.write(require('./.github/marbust.json').clase||'interno')}catch(e){process.stdout.write('interno')}" 2>/dev/null || echo interno)"
           if [ "$CLASE" = "producto" ]; then
@@ -117,13 +162,40 @@ jobs:
           else
             NOV=$'- interna: skills oficiales sincronizadas desde ClaudeSkills@'"$SHORT"
           fi
+          BODY="$(printf '## Resumen\nSincroniza las skills base desde el directorio oficial MarbustTechnologyCompany/ClaudeSkills@%s. Copia automática: no edites a mano las skills del repo; una mejora nace en el directorio oficial y se propaga.\n\nSe mergea sola si solo toca archivos SKILL.md bajo %s y cada uno es idéntico al oficial (ya revisado allí).\n\n## Novedad\n\n%s\n\n## Cómo probar\nRevisar el diff de %s: coincide con la versión oficial.\n\n---\n\n> Generado por el Action reusable sync-skills. Entra por squash.' "$SHORT" "$DEST" "$NOV" "$DEST")"
+
+          # La rama chore/sync-skills-<versión> es del bot: se reconstruye SIEMPRE desde la copia
+          # oficial recién clonada (force-push). Así, si una corrida anterior falló a mitad (rama sin
+          # PR, PR sin merge) o alguien tocó la rama, esta corrida la deja exacta y reintenta.
           git config user.name "marbust-skills-sync"
           git config user.email "noreply@marbust.com"
-          git checkout -b "$BR"
+          git checkout -B "$BR"
           git commit -m "chore: sincronizar skills oficiales desde ClaudeSkills@${SHORT}"
-          git push -u origin "$BR"
-          BODY="$(printf '## Resumen\nSincroniza las skills base desde el directorio oficial MarbustTechnologyCompany/ClaudeSkills@%s. Copia automática: no edites a mano las skills del repo; una mejora nace en el directorio oficial y se propaga.\n\n## Novedad\n\n%s\n\n## Cómo probar\nRevisar el diff de %s: coincide con la versión oficial.\n\n---\n\n> Generado por el Action reusable sync-skills. Entra por squash.' "$SHORT" "$NOV" "$DEST")"
-          gh pr create --title "chore: sincronizar skills oficiales (ClaudeSkills@${SHORT})" --body "$BODY"
+          SHA="$(git rev-parse HEAD)"
+          git push --force -u origin "$BR"
+
+          PR="$(gh pr list --state open --head "$BR" --base "$BASE" --json number,isCrossRepository \
+                  --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')"
+          if [ -z "$PR" ]; then
+            URL="$(gh pr create --head "$BR" --base "$BASE" --title "$TITULO" --body "$BODY")"
+            echo "PR: $URL"
+            PR="${URL##*/}"
+          fi
+          cerrar_obsoletos
+
+          # Merge automático SOLO si el commit es una copia exacta de las skills oficiales (ya
+          # revisadas en ClaudeSkills) y el PR sigue apuntando a ESE commit. Cualquier otra cosa
+          # queda abierta para revisión humana. Si el repo exige revisiones o checks que impiden el
+          # merge, también queda abierto. Un merge con el GITHUB_TOKEN no dispara otros workflows:
+          # no redespliega el sitio.
+          MAL="$(verificar_commit "$SHA")"
+          if [ -n "$MAL" ]; then
+            echo "::warning::El PR #$PR no es una copia exacta de las skills oficiales; queda abierto para revisión:"
+            printf '%s\n' "$MAL"
+            exit 0
+          fi
+          gh pr merge "$PR" --squash --delete-branch --match-head-commit "$SHA" \
+            || echo "::warning::No se pudo mergear el PR #$PR; queda abierto"
 
       - name: Limpiar la deploy key
         if: always()
