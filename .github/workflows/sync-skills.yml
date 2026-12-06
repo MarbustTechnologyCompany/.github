@@ -5,12 +5,17 @@ name: sync-skills (reusable)
 #   jobs:
 #     sync:
 #       uses: MarbustTechnologyCompany/.github/.github/workflows/sync-skills.yml@main
-#       secrets: inherit                 # pasa el secret SKILLS_DEPLOY_KEY del repo
+#       permissions:                     # el default de la org es read y un reusable no puede
+#         contents: write                # exceder los permisos del caller (startup_failure)
+#         pull-requests: write
+#       secrets:
+#         SKILLS_DEPLOY_KEY: ${{ secrets.SKILLS_DEPLOY_KEY }}
 #       with:
 #         skills: trabajar-un-issue,escribir-un-issue,revisar-codigo
 #
-# Copia las skills designadas desde el directorio oficial ClaudeSkills (solo lectura)
-# y abre un PR si cambiaron. No edites a mano la copia del repo: se sincroniza desde aquí.
+# Copia las skills designadas desde el directorio oficial ClaudeSkills (solo lectura), abre un
+# PR si cambiaron, cierra los PRs de sincronización obsoletos y mergea el nuevo si solo toca
+# archivos SKILL.md bajo la carpeta destino. No edites a mano la copia del repo.
 
 on:
   workflow_call:
@@ -93,23 +98,59 @@ jobs:
             cp -- "$src" "$DEST/$s/SKILL.md"
           done
 
-      - name: Abrir PR si hay cambios
+      - name: Abrir el PR, cerrar los obsoletos y mergear
         env:
           GH_TOKEN: ${{ github.token }}
           DEST: ${{ inputs.dest }}
         run: |
           set -euo pipefail
+          SHORT="$(git -C /tmp/claudeskills rev-parse --short HEAD)"
+          BR="chore/sync-skills-${SHORT}"
+          DEST_RE="$(printf '%s' "${DEST%/}" | sed 's/[][.^$*+?(){}|\]/\&/g')"
+
+          # Cierra los PRs de sincronización abiertos de OTRAS versiones de ClaudeSkills: ya
+          # quedaron obsoletos (antes se acumulaban, uno por versión, sin que nadie los cerrara).
+          cerrar_obsoletos() {
+            gh pr list --state open --limit 100 --json number,headRefName \
+              --jq ".[] | select(.headRefName | startswith(\"chore/sync-skills-\")) | select(.headRefName != \"$BR\") | .number" |
+            while read -r n; do
+              gh pr close "$n" --delete-branch \
+                --comment "Reemplazado por la sincronización con ClaudeSkills@${SHORT}. Se cierra por obsoleto." \
+                || echo "::warning::No se pudo cerrar el PR #$n"
+            done
+          }
+
+          # Merge automático SOLO si el PR toca exclusivamente archivos SKILL.md bajo $DEST: es una
+          # copia exacta del directorio oficial, cuyo contenido ya se revisó en ClaudeSkills. Si toca
+          # cualquier otra cosa, queda abierto para revisión humana. Si el repo exige revisiones o
+          # checks que impiden el merge, también queda abierto (con aviso en el log).
+          # Un merge hecho con el GITHUB_TOKEN no dispara otros workflows: no redespliega el sitio.
+          mergear() {
+            local pr="$1" fuera
+            fuera="$(gh pr diff "$pr" --name-only | grep -vE "^${DEST_RE}/[A-Za-z0-9._-]+/SKILL\.md$" || true)"
+            if [ -n "$fuera" ]; then
+              echo "::warning::El PR #$pr toca archivos fuera de las skills; queda abierto para revisión:"
+              printf '%s\n' "$fuera"
+              return 0
+            fi
+            gh pr merge "$pr" --squash --delete-branch || echo "::warning::No se pudo mergear el PR #$pr; queda abierto"
+          }
+
           git add -- "$DEST"
           if git diff --cached --quiet; then
             echo "Las skills ya están al día; sin PR."
+            cerrar_obsoletos
             exit 0
           fi
-          SHORT="$(git -C /tmp/claudeskills rev-parse --short HEAD)"
-          BR="chore/sync-skills-${SHORT}"
+
           if git ls-remote --exit-code --heads origin "$BR" >/dev/null 2>&1; then
-            echo "Ya existe la rama $BR para este commit de ClaudeSkills; nada que hacer en esta corrida."
+            # Una corrida anterior ya abrió el PR de esta versión (p. ej. falló el merge): reintenta.
+            PR="$(gh pr list --state open --head "$BR" --json number --jq '.[0].number // empty')"
+            cerrar_obsoletos
+            if [ -n "$PR" ]; then mergear "$PR"; else echo "Ya existe la rama $BR sin PR abierto; nada que hacer."; fi
             exit 0
           fi
+
           # Novedad según la clase del repo destino (producto exige pública+hito; cliente/interno solo interna)
           CLASE="$(node -e "try{process.stdout.write(require('./.github/marbust.json').clase||'interno')}catch(e){process.stdout.write('interno')}" 2>/dev/null || echo interno)"
           if [ "$CLASE" = "producto" ]; then
@@ -117,13 +158,18 @@ jobs:
           else
             NOV=$'- interna: skills oficiales sincronizadas desde ClaudeSkills@'"$SHORT"
           fi
+
           git config user.name "marbust-skills-sync"
           git config user.email "noreply@marbust.com"
           git checkout -b "$BR"
           git commit -m "chore: sincronizar skills oficiales desde ClaudeSkills@${SHORT}"
           git push -u origin "$BR"
-          BODY="$(printf '## Resumen\nSincroniza las skills base desde el directorio oficial MarbustTechnologyCompany/ClaudeSkills@%s. Copia automática: no edites a mano las skills del repo; una mejora nace en el directorio oficial y se propaga.\n\n## Novedad\n\n%s\n\n## Cómo probar\nRevisar el diff de %s: coincide con la versión oficial.\n\n---\n\n> Generado por el Action reusable sync-skills. Entra por squash.' "$SHORT" "$NOV" "$DEST")"
-          gh pr create --title "chore: sincronizar skills oficiales (ClaudeSkills@${SHORT})" --body "$BODY"
+
+          BODY="$(printf '## Resumen\nSincroniza las skills base desde el directorio oficial MarbustTechnologyCompany/ClaudeSkills@%s. Copia automática: no edites a mano las skills del repo; una mejora nace en el directorio oficial y se propaga.\n\nSe mergea sola si solo toca archivos SKILL.md bajo %s (copia exacta del oficial, ya revisado allí).\n\n## Novedad\n\n%s\n\n## Cómo probar\nRevisar el diff de %s: coincide con la versión oficial.\n\n---\n\n> Generado por el Action reusable sync-skills. Entra por squash.' "$SHORT" "$DEST" "$NOV" "$DEST")"
+          URL="$(gh pr create --title "chore: sincronizar skills oficiales (ClaudeSkills@${SHORT})" --body "$BODY")"
+          echo "PR: $URL"
+          cerrar_obsoletos
+          mergear "${URL##*/}"
 
       - name: Limpiar la deploy key
         if: always()
